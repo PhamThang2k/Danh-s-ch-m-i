@@ -1,0 +1,190 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() > 0 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedEmail() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isAdmin() {
+      return isVerifiedEmail() && (
+        request.auth.token.email == 'donglaizans@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isValidWebhookUrl(url) {
+      return url is string &&
+        url.size() <= 300 &&
+        (url.size() == 0 || url.matches('^https://script\\.google\\.com/macros/s/[a-zA-Z0-9_\\-]+/exec$'));
+    }
+
+    function isValidSheetSettings(data) {
+      return data.keys().hasAll(['spreadsheetId', 'activeSheetTitle', 'updatedAt']) &&
+        data.keys().hasOnly(['spreadsheetId', 'activeSheetTitle', 'webhookUrl', 'updatedAt']) &&
+        data.spreadsheetId is string &&
+        data.spreadsheetId.size() >= 10 &&
+        data.spreadsheetId.size() <= 128 &&
+        data.spreadsheetId.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.activeSheetTitle is string &&
+        data.activeSheetTitle.size() <= 128 &&
+        (!('webhookUrl' in data) || isValidWebhookUrl(data.webhookUrl)) &&
+        data.updatedAt == request.time;
+    }
+
+    function isValidAdminAuth(data) {
+      return data.keys().hasAll(['saltHex', 'hashHex', 'updatedAt']) &&
+        data.keys().hasOnly(['saltHex', 'hashHex', 'updatedAt']) &&
+        data.saltHex is string &&
+        data.saltHex.size() >= 32 &&
+        data.saltHex.size() <= 64 &&
+        data.saltHex.matches('^[a-f0-9]+$') &&
+        data.hashHex is string &&
+        data.hashHex.size() >= 64 &&
+        data.hashHex.size() <= 128 &&
+        data.hashHex.matches('^[a-f0-9]+$') &&
+        data.updatedAt == request.time;
+    }
+
+    function isValidGuestRsvp(data) {
+      return data.keys().hasAll([
+          'spreadsheetId',
+          'guestId',
+          'rowNumber',
+          'name',
+          'title',
+          'unit',
+          'rsvp',
+          'lateMinutes',
+          'note',
+          'displayUpdatedAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'spreadsheetId',
+          'guestId',
+          'rowNumber',
+          'name',
+          'title',
+          'unit',
+          'rsvp',
+          'lateMinutes',
+          'note',
+          'displayUpdatedAt',
+          'updatedAt'
+        ]) &&
+        data.spreadsheetId is string &&
+        data.spreadsheetId.size() >= 10 &&
+        data.spreadsheetId.size() <= 128 &&
+        data.spreadsheetId.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.guestId is string &&
+        data.guestId.size() >= 1 &&
+        data.guestId.size() <= 64 &&
+        data.guestId.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.rowNumber is int &&
+        data.rowNumber >= 2 &&
+        data.rowNumber <= 50000 &&
+        data.name is string &&
+        data.name.size() >= 1 &&
+        data.name.size() <= 200 &&
+        data.title is string &&
+        data.title.size() <= 200 &&
+        data.unit is string &&
+        data.unit.size() <= 200 &&
+        data.rsvp is string &&
+        data.rsvp in ['yes', 'no'] &&
+        data.lateMinutes is int &&
+        data.lateMinutes >= 0 &&
+        data.lateMinutes <= 480 &&
+        data.note is string &&
+        data.note.size() <= 500 &&
+        data.displayUpdatedAt is string &&
+        data.displayUpdatedAt.size() <= 64 &&
+        data.updatedAt == request.time;
+    }
+
+    // Shared configuration documents (public single-doc get for cross-device sync, admin-only writes)
+    match /settings/{settingId} {
+      allow list: if false;
+
+      allow get: if isValidId(settingId) && (settingId == 'sheet' || settingId == 'adminAuth');
+
+      allow create: if isAdmin() && isValidId(settingId) && (
+        (settingId == 'sheet' && isValidSheetSettings(incoming())) ||
+        (settingId == 'adminAuth' && isValidAdminAuth(incoming()))
+      );
+
+      allow update: if isAdmin() && isValidId(settingId) && (
+        (
+          settingId == 'sheet' &&
+          isValidSheetSettings(incoming()) &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['spreadsheetId', 'activeSheetTitle', 'webhookUrl', 'updatedAt'])
+        ) ||
+        (
+          settingId == 'adminAuth' &&
+          isValidAdminAuth(incoming()) &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['saltHex', 'hashHex', 'updatedAt'])
+        )
+      );
+
+      allow delete: if false;
+    }
+
+    // Delegate RSVP confirmations (no PII; allows QR visitors to persist immediately, admin-only delete)
+    match /rsvps/{rsvpId} {
+      allow get: if isValidId(rsvpId);
+
+      allow list: if resource.data.spreadsheetId is string &&
+        resource.data.spreadsheetId.size() >= 10 &&
+        resource.data.spreadsheetId.size() <= 128 &&
+        resource.data.rsvp in ['yes', 'no'];
+
+      allow create: if isValidId(rsvpId) && isValidGuestRsvp(incoming());
+
+      allow update: if isValidId(rsvpId) &&
+        isValidGuestRsvp(incoming()) &&
+        incoming().spreadsheetId == existing().spreadsheetId &&
+        incoming().guestId == existing().guestId &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'rowNumber',
+          'name',
+          'title',
+          'unit',
+          'rsvp',
+          'lateMinutes',
+          'note',
+          'displayUpdatedAt',
+          'updatedAt'
+        ]);
+
+      allow delete: if isAdmin() && isValidId(rsvpId);
+    }
+
+    // Admin registry (read self only, no client self-promotion)
+    match /admins/{adminUid} {
+      allow list: if false;
+      allow get: if isSignedIn() && isValidId(adminUid) && request.auth.uid == adminUid;
+      allow create, update, delete: if false;
+    }
+  }
+}
