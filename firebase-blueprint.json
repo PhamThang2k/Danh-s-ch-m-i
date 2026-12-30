@@ -2,7 +2,7 @@
   "entities": {
     "SheetSettings": {
       "title": "SheetSettings",
-      "description": "Shared Google Sheet link, active tab, and optional Apps Script webhook URL automatically synced across every device.",
+      "description": "Shared Google Sheet link and active tab automatically loaded on every device.",
       "type": "object",
       "properties": {
         "spreadsheetId": {
@@ -17,12 +17,6 @@
           "description": "Preferred Google Sheet tab name.",
           "maxLength": 128
         },
-        "webhookUrl": {
-          "type": "string",
-          "description": "Optional Google Apps Script Web App URL for direct no-login RSVP writes to Google Sheets.",
-          "maxLength": 300,
-          "pattern": "^(|https://script\\.google\\.com/macros/s/[a-zA-Z0-9_\\-]+/exec)$"
-        },
         "updatedAt": {
           "type": "string",
           "format": "date-time",
@@ -30,84 +24,6 @@
         }
       },
       "required": ["spreadsheetId", "activeSheetTitle", "updatedAt"]
-    },
-    "GuestRsvp": {
-      "title": "GuestRsvp",
-      "description": "Real-time delegate RSVP confirmation submitted from any device (including QR code visitors without Google login).",
-      "type": "object",
-      "properties": {
-        "spreadsheetId": {
-          "type": "string",
-          "description": "Google Sheets spreadsheet ID owning this delegate row.",
-          "minLength": 10,
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "guestId": {
-          "type": "string",
-          "description": "Stable delegate identifier matching the spreadsheet row.",
-          "minLength": 1,
-          "maxLength": 64,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "rowNumber": {
-          "type": "integer",
-          "description": "1-indexed Google Sheet row number for this delegate."
-        },
-        "name": {
-          "type": "string",
-          "description": "Delegate display name.",
-          "minLength": 1,
-          "maxLength": 200
-        },
-        "title": {
-          "type": "string",
-          "description": "Delegate role or title.",
-          "maxLength": 200
-        },
-        "unit": {
-          "type": "string",
-          "description": "Delegate unit or organization.",
-          "maxLength": 200
-        },
-        "rsvp": {
-          "type": "string",
-          "description": "Attendance choice.",
-          "enum": ["yes", "no"]
-        },
-        "lateMinutes": {
-          "type": "integer",
-          "description": "Estimated late arrival minutes (0 when on time or not attending)."
-        },
-        "note": {
-          "type": "string",
-          "description": "Optional note from delegate.",
-          "maxLength": 500
-        },
-        "displayUpdatedAt": {
-          "type": "string",
-          "description": "Formatted Vietnamese timestamp displayed in UI and Google Sheet.",
-          "maxLength": 64
-        },
-        "updatedAt": {
-          "type": "string",
-          "format": "date-time",
-          "description": "Server timestamp of the confirmation."
-        }
-      },
-      "required": [
-        "spreadsheetId",
-        "guestId",
-        "rowNumber",
-        "name",
-        "title",
-        "unit",
-        "rsvp",
-        "lateMinutes",
-        "note",
-        "displayUpdatedAt",
-        "updatedAt"
-      ]
     },
     "AdminAuthConfig": {
       "title": "AdminAuthConfig",
@@ -159,13 +75,9 @@
       "schema": { "$ref": "#/entities/SheetSettings" },
       "description": "Global application settings documents: 'sheet' (SheetSettings) and 'adminAuth' (AdminAuthConfig)."
     },
-    "/rsvps/{rsvpId}": {
-      "schema": { "$ref": "#/entities/GuestRsvp" },
-      "description": "Shared delegate RSVP confirmations persisted immediately from any device and synced automatically to Google Sheets."
-    },
     "/admins/{adminUid}": {
       "schema": { "$ref": "#/entities/AdminUser" },
-      "description": "Trusted organizer admin accounts granted write access to shared settings and RSVP deletions."
+      "description": "Trusted organizer admin accounts granted write access to shared settings."
     }
   }
 }

@@ -1,17 +1,12 @@
 import { getApps, initializeApp } from 'firebase/app';
 import { getAuth } from 'firebase/auth';
 import {
-  collection,
   doc,
   getDoc,
   getDocFromServer,
   getFirestore,
-  limit,
-  onSnapshot,
-  query,
   serverTimestamp,
   setDoc,
-  where,
 } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 
@@ -92,22 +87,6 @@ void testConnection();
 export interface SharedSheetSettings {
   spreadsheetId: string;
   activeSheetTitle: string;
-  webhookUrl: string;
-}
-
-export interface SharedGuestRsvp {
-  rsvpId: string;
-  spreadsheetId: string;
-  guestId: string;
-  rowNumber: number;
-  name: string;
-  title: string;
-  unit: string;
-  rsvp: 'yes' | 'no';
-  lateMinutes: number;
-  note: string;
-  displayUpdatedAt: string;
-  updatedAtMs: number;
 }
 
 interface AdminAuthRecord {
@@ -182,9 +161,8 @@ export async function fetchSharedSheetSettings(): Promise<SharedSheetSettings | 
     const spreadsheetId = typeof data?.spreadsheetId === 'string' ? data.spreadsheetId.trim() : '';
     const activeSheetTitle =
       typeof data?.activeSheetTitle === 'string' ? data.activeSheetTitle.trim() : '';
-    const webhookUrl = typeof data?.webhookUrl === 'string' ? data.webhookUrl.trim() : '';
     if (!spreadsheetId) return null;
-    return { spreadsheetId, activeSheetTitle, webhookUrl };
+    return { spreadsheetId, activeSheetTitle };
   } catch (error) {
     if (isPermissionDeniedError(error)) {
       handleFirestoreError(error, OperationType.GET, path);
@@ -195,124 +173,18 @@ export async function fetchSharedSheetSettings(): Promise<SharedSheetSettings | 
 
 export async function saveSharedSheetSettings(
   spreadsheetId: string,
-  activeSheetTitle: string,
-  webhookUrl?: string
+  activeSheetTitle: string
 ): Promise<void> {
   const path = 'settings/sheet';
   try {
-    const payload: Record<string, unknown> = {
-      spreadsheetId: spreadsheetId.trim().slice(0, 128),
-      activeSheetTitle: activeSheetTitle.trim().slice(0, 128),
-      updatedAt: serverTimestamp(),
-    };
-    if (webhookUrl !== undefined) {
-      payload.webhookUrl = webhookUrl.trim().slice(0, 300);
-    }
-    await setDoc(doc(db, 'settings', 'sheet'), payload, { merge: webhookUrl === undefined });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, path);
-  }
-}
-
-export function makeRsvpDocId(spreadsheetId: string, guestId: string): string {
-  const safeSheet = spreadsheetId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48);
-  const safeGuest = guestId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 24);
-  return `s_${safeSheet}_r_${safeGuest}`;
-}
-
-export async function saveGuestRsvpToFirestore(input: {
-  spreadsheetId: string;
-  guestId: string;
-  rowNumber: number;
-  name: string;
-  title: string;
-  unit: string;
-  rsvp: 'yes' | 'no';
-  lateMinutes: number;
-  note: string;
-  displayUpdatedAt: string;
-}): Promise<void> {
-  const cleanSheetId = input.spreadsheetId.trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 128);
-  const cleanGuestId = input.guestId.trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
-  if (cleanSheetId.length < 10 || !cleanGuestId) return;
-
-  const docId = makeRsvpDocId(cleanSheetId, cleanGuestId);
-  const path = `rsvps/${docId}`;
-  const sanitizedRow = Math.min(50000, Math.max(2, Math.floor(Number(input.rowNumber) || 2)));
-  const sanitizedLate =
-    input.rsvp === 'yes'
-      ? Math.min(480, Math.max(0, Math.floor(Number(input.lateMinutes) || 0)))
-      : 0;
-
-  try {
-    await setDoc(doc(db, 'rsvps', docId), {
-      spreadsheetId: cleanSheetId,
-      guestId: cleanGuestId,
-      rowNumber: sanitizedRow,
-      name: input.name.trim().slice(0, 200) || 'Đại biểu',
-      title: input.title.trim().slice(0, 200),
-      unit: input.unit.trim().slice(0, 200),
-      rsvp: input.rsvp,
-      lateMinutes: sanitizedLate,
-      note: input.note.trim().slice(0, 500),
-      displayUpdatedAt: input.displayUpdatedAt.trim().slice(0, 64),
+    await setDoc(doc(db, 'settings', 'sheet'), {
+      spreadsheetId: spreadsheetId.trim(),
+      activeSheetTitle: activeSheetTitle.trim(),
       updatedAt: serverTimestamp(),
     });
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
   }
-}
-
-export function subscribeToSheetRsvps(
-  spreadsheetId: string,
-  onData: (records: SharedGuestRsvp[]) => void,
-  onError?: (error: unknown) => void
-): () => void {
-  const cleanSheetId = spreadsheetId.trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 128);
-  if (cleanSheetId.length < 10) {
-    onData([]);
-    return () => {};
-  }
-  const path = 'rsvps';
-  const liveQuery = query(
-    collection(db, path),
-    where('spreadsheetId', '==', cleanSheetId),
-    limit(1000)
-  );
-  return onSnapshot(
-    liveQuery,
-    (snapshot) => {
-      const items: SharedGuestRsvp[] = [];
-      snapshot.forEach((d) => {
-        const data = d.data();
-        if (data?.rsvp !== 'yes' && data?.rsvp !== 'no') return;
-        const ts = data?.updatedAt as { toMillis?: () => number } | undefined;
-        items.push({
-          rsvpId: d.id,
-          spreadsheetId: String(data.spreadsheetId || ''),
-          guestId: String(data.guestId || ''),
-          rowNumber: Number(data.rowNumber) || 2,
-          name: String(data.name || ''),
-          title: String(data.title || ''),
-          unit: String(data.unit || ''),
-          rsvp: data.rsvp,
-          lateMinutes: Number(data.lateMinutes) || 0,
-          note: String(data.note || ''),
-          displayUpdatedAt: String(data.displayUpdatedAt || ''),
-          updatedAtMs: typeof ts?.toMillis === 'function' ? ts.toMillis() : 0,
-        });
-      });
-      items.sort((a, b) => b.updatedAtMs - a.updatedAtMs);
-      onData(items);
-    },
-    (error) => {
-      if (onError) {
-        onError(error);
-      } else {
-        handleFirestoreError(error, OperationType.LIST, path);
-      }
-    }
-  );
 }
 
 async function fetchAdminAuthRecord(): Promise<AdminAuthRecord | null> {

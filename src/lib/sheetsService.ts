@@ -37,8 +37,6 @@ export interface SheetColumnMap {
   lateIdx: number;
   noteIdx: number;
   updatedAtIdx: number;
-  yesIsCheckbox?: boolean;
-  noIsCheckbox?: boolean;
 }
 
 export interface LoadedSheetData {
@@ -103,10 +101,7 @@ function normalizeHeader(value: string): string {
 }
 
 function isTruthyMark(value: string): boolean {
-  const trimmed = String(value || '').trim();
-  if (!trimmed) return false;
-  if (/[✓✔☑√]/.test(trimmed)) return true;
-  const norm = normalizeHeader(trimmed);
+  const norm = normalizeHeader(value);
   if (!norm) return false;
   return (
     norm === 'x' ||
@@ -842,6 +837,22 @@ export async function loadGuestsFromPublicSheet(
   if (!cleanId) {
     throw new SheetsApiError('Mã bảng tính Google Sheet không hợp lệ.', 400);
   }
+  if (!sheetTitle) {
+    try {
+      const exportUrl = `https://docs.google.com/spreadsheets/d/${encodeURIComponent(cleanId)}/export?format=csv`;
+      const exportRes = await fetch(exportUrl, { cache: 'no-store' });
+      if (exportRes.ok) {
+        const exportType = exportRes.headers.get('content-type') || '';
+        const exportText = await exportRes.text();
+        if (!exportType.includes('text/html') && !exportText.trimStart().startsWith('<!DOCTYPE')) {
+          const rows = parseCsvToRows(exportText);
+          if (rows.length > 0) return parseSheetRows(rows);
+        }
+      }
+    } catch {
+      // Fall back to gviz endpoint below
+    }
+  }
   const params = new URLSearchParams({ tqx: 'out:csv' });
   if (sheetTitle) {
     params.set('sheet', sheetTitle);
@@ -934,25 +945,6 @@ function parseNonEmptySheetRows(rows: string[][]): LoadedSheetData {
     }
     columnMap.nameIdx = bestNameCol;
   }
-
-  // Detect native Google Sheets checkbox columns (TRUE/FALSE cells)
-  const detectCheckboxCol = (colIdx: number): boolean => {
-    if (colIdx === -1) return false;
-    let boolCount = 0;
-    let otherCount = 0;
-    for (let r = headerRowIndex + 1; r < Math.min(rows.length, headerRowIndex + 60); r++) {
-      const raw = String((rows[r] || [])[colIdx] ?? '').trim().toUpperCase();
-      if (!raw) continue;
-      if (raw === 'TRUE' || raw === 'FALSE') {
-        boolCount += 1;
-      } else {
-        otherCount += 1;
-      }
-    }
-    return boolCount > 0 && otherCount === 0;
-  };
-  columnMap.yesIsCheckbox = detectCheckboxCol(columnMap.yesIdx);
-  columnMap.noIsCheckbox = detectCheckboxCol(columnMap.noIdx);
 
   const guests: SheetGuest[] = [];
   for (let i = headerRowIndex + 1; i < rows.length; i++) {
@@ -1130,16 +1122,8 @@ export async function updateGuestRsvpInSheet(
   }
 
   const sheetPrefix = escapeSheetTitle(sheetTitle);
-  const yesVal: string | boolean = columnMap.yesIsCheckbox
-    ? payload.rsvp === 'yes'
-    : payload.rsvp === 'yes'
-    ? '✓'
-    : '';
-  const noVal: string | boolean = columnMap.noIsCheckbox
-    ? payload.rsvp === 'no'
-    : payload.rsvp === 'no'
-    ? '✓'
-    : '';
+  const yesVal = payload.rsvp === 'yes' ? 'X' : '';
+  const noVal = payload.rsvp === 'no' ? 'X' : '';
   const lateVal =
     payload.rsvp === 'yes' && payload.lateMinutes > 0 ? payload.lateMinutes : '';
 
@@ -1269,20 +1253,12 @@ export async function syncAllRsvpsToSheet(
   }
 
   const sheetPrefix = escapeSheetTitle(sheetTitle);
-  const data: { range: string; values: (string | number | boolean)[][] }[] = [];
+  const data: { range: string; values: (string | number)[][] }[] = [];
 
   guests.forEach((guest) => {
     if (!guest.rowNumber || guest.rowNumber < 2) return;
-    const yesVal: string | boolean = columnMap.yesIsCheckbox
-      ? guest.rsvp === 'yes'
-      : guest.rsvp === 'yes'
-      ? '✓'
-      : '';
-    const noVal: string | boolean = columnMap.noIsCheckbox
-      ? guest.rsvp === 'no'
-      : guest.rsvp === 'no'
-      ? '✓'
-      : '';
+    const yesVal = guest.rsvp === 'yes' ? 'X' : '';
+    const noVal = guest.rsvp === 'no' ? 'X' : '';
     const lateVal =
       guest.rsvp === 'yes' && guest.lateMinutes > 0 ? guest.lateMinutes : '';
 

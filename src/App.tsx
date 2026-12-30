@@ -22,6 +22,7 @@ import {
   getAccessToken,
   googleSignIn,
   initAuth,
+  logout as googleLogout,
 } from './lib/googleAuth';
 import {
   SheetColumnMap,
@@ -36,20 +37,12 @@ import {
   loadGuestsFromPublicSheet,
   loadGuestsFromSheet,
   splitNameAndTitle,
-  syncAllRsvpsToSheet,
   updateGuestRsvpInSheet,
 } from './lib/sheetsService';
 import { getHighlightSegments, normalizeVi, searchGuestsByName } from './lib/guestSearch';
 import {
-  SharedGuestRsvp,
-  checkSharedAdminPasswordConfigured,
   fetchSharedSheetSettings,
-  isPermissionDeniedError,
-  saveGuestRsvpToFirestore,
-  saveSharedAdminPassword,
   saveSharedSheetSettings,
-  subscribeToSheetRsvps,
-  verifySharedAdminPassword,
 } from './lib/firebaseConfigService';
 import { SheetConfigDrawer } from './components/SheetConfigDrawer';
 
@@ -229,19 +222,13 @@ export default function App() {
   const [searchQuery, setSearchQuery] = useState('');
   const [isDropdownOpen, setIsDropdownOpen] = useState(false);
 
-  // Private organizer drawer state (password-protected via server API)
+  // Private organizer drawer state (direct Google Sign-In)
   const [isConfigOpen, setIsConfigOpen] = useState<boolean>(() => {
     const params = new URLSearchParams(window.location.search);
     return params.get('admin') === '1';
   });
-  const [adminToken, setAdminToken] = useState<string | null>(null);
-  const [isCheckingAdminStatus, setIsCheckingAdminStatus] = useState(false);
-  const [adminSetupRequired, setAdminSetupRequired] = useState(false);
-  const [isSubmittingAdminAuth, setIsSubmittingAdminAuth] = useState(false);
-  const [isChangingPassword, setIsChangingPassword] = useState(false);
-  const [adminAuthError, setAdminAuthError] = useState<string | null>(null);
 
-  // Google Sheets session (in-memory only, separate from password lock)
+  // Google Sheets session (in-memory only)
   const [user, setUser] = useState<User | null>(null);
   const [token, setToken] = useState<string | null>(null);
   const [isLoggingInGoogle, setIsLoggingInGoogle] = useState(false);
@@ -267,37 +254,13 @@ export default function App() {
   });
   const [isLoadingSheet, setIsLoadingSheet] = useState(false);
   const [publicSheetError, setPublicSheetError] = useState<string | null>(null);
-  const [isAutoSyncingSheet, setIsAutoSyncingSheet] = useState(false);
-  const [sharedRsvps, setSharedRsvps] = useState<SharedGuestRsvp[]>([]);
 
   const [toast, setToast] = useState<ToastState>(null);
 
-  // Merge live Firestore RSVP records onto the base Google Sheet guest list
-  const mergedGuests = useMemo(() => {
-    if (sharedRsvps.length === 0) return guests;
-    const byGuestId = new Map<string, SharedGuestRsvp>();
-    const byRowNumber = new Map<number, SharedGuestRsvp>();
-    for (const r of sharedRsvps) {
-      if (r.guestId) byGuestId.set(r.guestId, r);
-      if (r.rowNumber >= 2) byRowNumber.set(r.rowNumber, r);
-    }
-    return guests.map((g) => {
-      const match = byGuestId.get(g.id) || byRowNumber.get(g.rowNumber);
-      if (!match) return g;
-      return {
-        ...g,
-        rsvp: match.rsvp,
-        lateMinutes: match.lateMinutes,
-        note: match.note,
-        updatedAt: match.displayUpdatedAt || g.updatedAt,
-      };
-    });
-  }, [guests, sharedRsvps]);
-
   // RSVP Form local state for selected guest
   const currentGuest = useMemo(
-    () => mergedGuests.find((g) => g.id === selectedId),
-    [mergedGuests, selectedId]
+    () => guests.find((g) => g.id === selectedId),
+    [guests, selectedId]
   );
 
   const [rsvpStatus, setRsvpStatus] = useState<'yes' | 'no' | 'pending'>(
@@ -309,8 +272,6 @@ export default function App() {
 
   const searchRef = useRef<HTMLDivElement>(null);
   const toastTimerRef = useRef<number | null>(null);
-  const hydratedGuestIdRef = useRef<string>('');
-  const lastAutoSyncSigRef = useRef<string>('');
 
   const showToast = useCallback(
     (message: string, type: 'success' | 'error' | 'info' = 'success') => {
@@ -328,20 +289,16 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (!selectedId) {
-      hydratedGuestIdRef.current = '';
-      setRsvpStatus('pending');
-      setLateMinutes(0);
-      setGuestNote('');
-      return;
-    }
-    if (currentGuest && hydratedGuestIdRef.current !== selectedId) {
-      hydratedGuestIdRef.current = selectedId;
+    if (currentGuest) {
       setRsvpStatus(currentGuest.rsvp || 'pending');
       setLateMinutes(currentGuest.lateMinutes || 0);
       setGuestNote(currentGuest.note || '');
+    } else {
+      setRsvpStatus('pending');
+      setLateMinutes(0);
+      setGuestNote('');
     }
-  }, [selectedId, currentGuest]);
+  }, [currentGuest]);
 
   useEffect(() => {
     localStorage.setItem(GUESTS_STORAGE_KEY, JSON.stringify(guests));
@@ -434,15 +391,14 @@ export default function App() {
     [handleApiError, showToast]
   );
 
-  // Automatically sync shared Google Sheet ID and tab from Firestore across all devices
+  // Automatically sync shared Google Sheet ID & tab from Firestore across all devices
   useEffect(() => {
     let cancelled = false;
     const params = new URLSearchParams(window.location.search);
     const hasUrlSheet = Boolean(params.get('sheetId') || params.get('sheet'));
-    if (hasUrlSheet) return;
     fetchSharedSheetSettings()
       .then((shared) => {
-        if (cancelled || !shared) return;
+        if (cancelled || !shared || hasUrlSheet) return;
         const cleanId = extractSpreadsheetId(shared.spreadsheetId);
         if (!cleanId) return;
         setSpreadsheetId(cleanId);
@@ -459,112 +415,6 @@ export default function App() {
       cancelled = true;
     };
   }, []);
-
-  // Real-time subscription to ALL delegate RSVP confirmations in Firestore (works on every device)
-  useEffect(() => {
-    if (!spreadsheetId) {
-      setSharedRsvps([]);
-      return;
-    }
-    const unsubscribe = subscribeToSheetRsvps(
-      spreadsheetId,
-      (records) => {
-        setSharedRsvps(records);
-      },
-      (err) => {
-        console.error('Live RSVP subscription error:', err);
-      }
-    );
-    return unsubscribe;
-  }, [spreadsheetId]);
-
-  // Automatic background reconciliation: flush any Firestore RSVP that differs from Google Sheet (zero button clicks needed!)
-  useEffect(() => {
-    if (!spreadsheetId || sharedRsvps.length === 0 || guests.length === 0) return;
-
-    const byGuestId = new Map<string, SharedGuestRsvp>();
-    const byRowNumber = new Map<number, SharedGuestRsvp>();
-    for (const r of sharedRsvps) {
-      if (r.guestId) byGuestId.set(r.guestId, r);
-      if (r.rowNumber >= 2) byRowNumber.set(r.rowNumber, r);
-    }
-
-    const differing: { guest: SheetGuest; record: SharedGuestRsvp }[] = [];
-    for (const g of guests) {
-      const rec = byGuestId.get(g.id) || byRowNumber.get(g.rowNumber);
-      if (!rec) continue;
-      if (
-        g.rsvp !== rec.rsvp ||
-        g.lateMinutes !== rec.lateMinutes ||
-        g.note.trim() !== rec.note.trim()
-      ) {
-        differing.push({ guest: g, record: rec });
-      }
-    }
-
-    if (differing.length === 0) return;
-    if (!token || !activeSheetTitle || headers.length === 0) return;
-
-    const signature = `${spreadsheetId}:${activeSheetTitle}:${differing
-      .map((d) => `${d.record.guestId}:${d.record.rsvp}:${d.record.lateMinutes}:${d.record.note}:${d.record.displayUpdatedAt}`)
-      .sort()
-      .join('|')}`;
-    if (lastAutoSyncSigRef.current === signature) return;
-
-    const timer = window.setTimeout(async () => {
-      lastAutoSyncSigRef.current = signature;
-      setIsAutoSyncingSheet(true);
-      try {
-        const toSync = differing.map((d) => ({
-          ...d.guest,
-          rsvp: d.record.rsvp,
-          lateMinutes: d.record.lateMinutes,
-          note: d.record.note,
-          updatedAt: d.record.displayUpdatedAt || d.guest.updatedAt,
-        }));
-        const res = await syncAllRsvpsToSheet(
-          token,
-          spreadsheetId,
-          activeSheetTitle,
-          headers,
-          columnMap,
-          toSync,
-          headerRowNumber
-        );
-        setHeaders(res.headers);
-        setColumnMap(res.columnMap);
-        setGuests((prev) =>
-          prev.map((g) => {
-            const rec = byGuestId.get(g.id) || byRowNumber.get(g.rowNumber);
-            if (!rec) return g;
-            return {
-              ...g,
-              rsvp: rec.rsvp,
-              lateMinutes: rec.lateMinutes,
-              note: rec.note,
-              updatedAt: rec.displayUpdatedAt || g.updatedAt,
-            };
-          })
-        );
-      } catch (err) {
-        console.error('Automatic Google Sheets reconciliation error:', err);
-        lastAutoSyncSigRef.current = '';
-      } finally {
-        setIsAutoSyncingSheet(false);
-      }
-    }, 1200);
-
-    return () => window.clearTimeout(timer);
-  }, [
-    spreadsheetId,
-    activeSheetTitle,
-    token,
-    headers,
-    headerRowNumber,
-    columnMap,
-    guests,
-    sharedRsvps,
-  ]);
 
   // Automatically pull the latest guest list from Google Sheets on every device (read-only public CSV when not signed into Google)
   const loadPublicSheet = useCallback(
@@ -609,47 +459,27 @@ export default function App() {
     void loadPublicSheet(spreadsheetId, activeSheetTitle || undefined, false);
   }, [spreadsheetId, activeSheetTitle, token, loadPublicSheet]);
 
-  const checkAdminStatus = useCallback(async () => {
-    setIsCheckingAdminStatus(true);
-    setAdminAuthError(null);
-    try {
-      const configured = await checkSharedAdminPasswordConfigured();
-      setAdminSetupRequired(!configured);
-    } catch {
-      setAdminAuthError('Không thể kết nối cơ sở dữ liệu để kiểm tra mật khẩu.');
-    } finally {
-      setIsCheckingAdminStatus(false);
-    }
-  }, []);
-
   useEffect(() => {
-    if (isConfigOpen && !adminToken) {
-      checkAdminStatus();
-    }
-  }, [isConfigOpen, adminToken, checkAdminStatus]);
-
-  useEffect(() => {
-    if (isConfigOpen && adminToken && token && spreadsheetId && !spreadsheetMeta) {
+    if (isConfigOpen && token && spreadsheetId && !spreadsheetMeta) {
       fetchSheetData(token, spreadsheetId, activeSheetTitle || undefined);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isConfigOpen, adminToken, token, spreadsheetId]);
+  }, [isConfigOpen, token, spreadsheetId]);
 
   const filteredGuests = useMemo(
-    () => searchGuestsByName(mergedGuests, searchQuery),
-    [mergedGuests, searchQuery]
+    () => searchGuestsByName(guests, searchQuery),
+    [guests, searchQuery]
   );
 
   const stats = useMemo(() => {
-    const yes = mergedGuests.filter((g) => g.rsvp === 'yes').length;
-    const no = mergedGuests.filter((g) => g.rsvp === 'no').length;
-    const late = mergedGuests.filter((g) => g.rsvp === 'yes' && g.lateMinutes > 0).length;
-    const pending = mergedGuests.length - yes - no;
-    return { total: mergedGuests.length, yes, no, late, pending };
-  }, [mergedGuests]);
+    const yes = guests.filter((g) => g.rsvp === 'yes').length;
+    const no = guests.filter((g) => g.rsvp === 'no').length;
+    const late = guests.filter((g) => g.rsvp === 'yes' && g.lateMinutes > 0).length;
+    const pending = guests.length - yes - no;
+    return { total: guests.length, yes, no, late, pending };
+  }, [guests]);
 
   const handleSelectGuest = (id: string) => {
-    hydratedGuestIdRef.current = '';
     setSelectedId(id);
     setSubmittedRsvp(null);
     setIsDropdownOpen(false);
@@ -659,10 +489,7 @@ export default function App() {
     window.history.pushState(null, '', `${window.location.pathname}?${params.toString()}`);
   };
 
-  // Delegate RSVP Save:
-  // 1. Instant local thank-you UI
-  // 2. Always persist immediately to shared Firestore (/rsvps) so zero confirmations are ever lost
-  // 3. Automatically update via Google Sheets API if an organizer Google session is active
+  // Delegate RSVP Save (always saves locally, silently syncs to Google Sheets in background if organizer token is active)
   const handleSaveRsvp = async () => {
     if (!currentGuest) return;
     if (rsvpStatus !== 'yes' && rsvpStatus !== 'no') {
@@ -672,7 +499,6 @@ export default function App() {
 
     const sanitizedLate =
       rsvpStatus === 'yes' ? Math.max(0, Math.floor(Number(lateMinutes) || 0)) : 0;
-    const cleanNote = guestNote.trim();
     const updatedAt = new Date().toLocaleString('vi-VN');
 
     const updated = guests.map((g) => {
@@ -681,7 +507,7 @@ export default function App() {
           ...g,
           rsvp: rsvpStatus,
           lateMinutes: sanitizedLate,
-          note: cleanNote,
+          note: guestNote.trim(),
           updatedAt,
         };
       }
@@ -695,31 +521,12 @@ export default function App() {
       unit: currentGuest.unit,
       rsvp: rsvpStatus,
       lateMinutes: sanitizedLate,
-      note: cleanNote,
+      note: guestNote.trim(),
       updatedAt,
     });
     window.scrollTo({ top: 0, behavior: 'smooth' });
 
-    // 1) Persistent save to shared Firestore (never lost, visible live in Quản lý across all devices)
-    if (spreadsheetId) {
-      saveGuestRsvpToFirestore({
-        spreadsheetId,
-        guestId: currentGuest.id,
-        rowNumber: currentGuest.rowNumber,
-        name: currentGuest.name,
-        title: currentGuest.title,
-        unit: currentGuest.unit,
-        rsvp: rsvpStatus,
-        lateMinutes: sanitizedLate,
-        note: cleanNote,
-        displayUpdatedAt: updatedAt,
-      }).catch((err) => {
-        console.error('Firestore RSVP save error:', err);
-        showToast('Chưa lưu được lên hệ thống chung. Vui lòng kiểm tra mạng và xác nhận lại.', 'error');
-      });
-    }
-
-    // 2) Direct Google Sheets API sync when organizer Google session is active
+    // Background silent sync when Google Sheets session is active
     const activeToken = token || getAccessToken();
     if (activeToken && spreadsheetId && activeSheetTitle && currentGuest.rowNumber >= 2) {
       try {
@@ -733,7 +540,7 @@ export default function App() {
           {
             rsvp: rsvpStatus,
             lateMinutes: sanitizedLate,
-            note: cleanNote,
+            note: guestNote.trim(),
             updatedAt,
           },
           headerRowNumber
@@ -741,127 +548,21 @@ export default function App() {
         setHeaders(res.headers);
         setColumnMap(res.columnMap);
       } catch (err) {
+        // Silent in background for delegate UI
         console.error('Background Google Sheets sync error:', err);
       }
     }
   };
 
-  // Organizer Private Drawer shared password authentication handlers (Firestore-backed, zero Vercel/GitHub env vars needed)
-  const ensureOrganizerGoogleSignIn = async (): Promise<{ user: User; accessToken: string }> => {
-    if (user && token) return { user, accessToken: token };
-    setIsLoggingInGoogle(true);
+  const handleLogoutGoogle = async () => {
     try {
-      const result = await googleSignIn();
-      setUser(result.user);
-      setToken(result.accessToken);
-      return result;
-    } finally {
-      setIsLoggingInGoogle(false);
+      await googleLogout();
+    } catch {
+      clearAccessToken();
     }
-  };
-
-  const handleAdminLogin = async (password: string) => {
-    setIsSubmittingAdminAuth(true);
-    setAdminAuthError(null);
-    try {
-      const result = await verifySharedAdminPassword(password);
-      if (!result.ok || !result.token) {
-        if (result.notConfigured) {
-          setAdminSetupRequired(true);
-        }
-        setAdminAuthError(result.error || 'Mật khẩu không chính xác. Vui lòng thử lại.');
-        return;
-      }
-      setAdminToken(result.token);
-      setAdminSetupRequired(false);
-      setAdminAuthError(null);
-      showToast('Đã mở khóa khu vực quản lý.', 'success');
-      if (token && spreadsheetId && !spreadsheetMeta) {
-        fetchSheetData(token, spreadsheetId, activeSheetTitle || undefined);
-      }
-    } catch (err) {
-      setAdminAuthError(
-        err instanceof Error ? err.message : 'Không thể xác thực mật khẩu lúc này.'
-      );
-    } finally {
-      setIsSubmittingAdminAuth(false);
-    }
-  };
-
-  const handleAdminSetup = async (password: string, confirmPassword: string) => {
-    if (password.length < 6) {
-      setAdminAuthError('Mật khẩu cần tối thiểu 6 ký tự.');
-      return;
-    }
-    if (password !== confirmPassword) {
-      setAdminAuthError('Mật khẩu xác nhận không khớp.');
-      return;
-    }
-    setIsSubmittingAdminAuth(true);
-    setAdminAuthError(null);
-    try {
-      await ensureOrganizerGoogleSignIn();
-      const newToken = await saveSharedAdminPassword(password);
-      setAdminToken(newToken);
-      setAdminSetupRequired(false);
-      setAdminAuthError(null);
-      showToast('Đã thiết lập mật khẩu quản lý chung cho mọi thiết bị!', 'success');
-      if (token && spreadsheetId && !spreadsheetMeta) {
-        fetchSheetData(token, spreadsheetId, activeSheetTitle || undefined);
-      }
-    } catch (err) {
-      if (isPermissionDeniedError(err)) {
-        setAdminAuthError(
-          'Tài khoản Google này không có quyền Ban tổ chức để lưu mật khẩu chung.'
-        );
-      } else {
-        setAdminAuthError(
-          'Không thể thiết lập mật khẩu. Vui lòng xác nhận đăng nhập Google Ban tổ chức.'
-        );
-      }
-    } finally {
-      setIsSubmittingAdminAuth(false);
-    }
-  };
-
-  const handleChangeAdminPassword = async (
-    newPassword: string,
-    confirmPassword: string
-  ): Promise<boolean> => {
-    if (newPassword.length < 6) {
-      showToast('Mật khẩu mới phải có tối thiểu 6 ký tự.', 'error');
-      return false;
-    }
-    if (newPassword !== confirmPassword) {
-      showToast('Mật khẩu xác nhận không khớp.', 'error');
-      return false;
-    }
-    setIsChangingPassword(true);
-    try {
-      await ensureOrganizerGoogleSignIn();
-      const nextToken = await saveSharedAdminPassword(newPassword);
-      setAdminToken(nextToken);
-      showToast('Đã đổi mật khẩu quản lý cho mọi thiết bị!', 'success');
-      return true;
-    } catch (err) {
-      if (isPermissionDeniedError(err)) {
-        showToast(
-          'Tài khoản Google này không có quyền Ban tổ chức để đổi mật khẩu chung.',
-          'error'
-        );
-      } else {
-        showToast('Chưa đổi được mật khẩu. Vui lòng đăng nhập Google Ban tổ chức.', 'error');
-      }
-      return false;
-    } finally {
-      setIsChangingPassword(false);
-    }
-  };
-
-  const handleAdminLogout = () => {
-    setAdminToken(null);
-    setAdminAuthError(null);
-    showToast('Đã đăng xuất khỏi khu vực quản lý.', 'info');
+    setUser(null);
+    setToken(null);
+    showToast('Đã đăng xuất tài khoản Google.', 'info');
   };
 
   const handleConnectGoogle = async () => {
@@ -1322,30 +1023,19 @@ export default function App() {
         </div>
       </footer>
 
-      {/* Private Organizer Drawer (Password Login) */}
+      {/* Private Organizer Drawer (Google Sign-In) */}
       <SheetConfigDrawer
         open={isConfigOpen}
         onClose={() => setIsConfigOpen(false)}
-        isAdminUnlocked={Boolean(adminToken)}
-        isCheckingAdminStatus={isCheckingAdminStatus}
-        adminSetupRequired={adminSetupRequired}
-        isSubmittingAuth={isSubmittingAdminAuth}
-        adminAuthError={adminAuthError}
-        onAdminLogin={handleAdminLogin}
-        onAdminSetup={handleAdminSetup}
-        onChangePassword={handleChangeAdminPassword}
-        isChangingPassword={isChangingPassword}
-        onAdminLogout={handleAdminLogout}
         isGoogleConnected={Boolean(user && token)}
         isLoggingInGoogle={isLoggingInGoogle}
         googleEmail={user?.email || null}
         onConnectGoogle={handleConnectGoogle}
+        onLogoutGoogle={handleLogoutGoogle}
         spreadsheetId={spreadsheetId}
         spreadsheetMeta={spreadsheetMeta}
         activeSheetTitle={activeSheetTitle}
         publicSheetError={publicSheetError}
-        isAutoSyncingSheet={isAutoSyncingSheet}
-        recentRsvps={sharedRsvps}
         stats={stats}
         isLoading={isLoadingSheet}
         onConnectSpreadsheet={handleConnectSpreadsheet}
